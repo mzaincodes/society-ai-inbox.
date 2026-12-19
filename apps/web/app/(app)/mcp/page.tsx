@@ -6,9 +6,10 @@ import { PageHeader } from '@/components/shell';
 
 export default function McpPage() {
   const { data: meta } = useApi<any>('/meta');
+  const { data: mcp } = useApi<{ token: string | null }>(meta?.mcpAuth ? '/auth/mcp-token' : null);
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
   const stdio = JSON.stringify({ mcpServers: { 'society-inbox': { command: 'node', args: ['<repo>/apps/api/dist/mcp/stdio.js'], env: { DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/inbox' } } } }, null, 2);
-  const http = JSON.stringify({ mcpServers: { 'society-inbox': { type: 'http', url: `${origin}/api/mcp`, ...(meta?.mcpAuth ? { headers: { Authorization: 'Bearer <MCP_TOKEN from .env>' } } : {}) } } }, null, 2);
+  const http = JSON.stringify({ mcpServers: { 'society-inbox': { type: 'http', url: `${origin}/api/mcp`, ...(meta?.mcpAuth ? { headers: { Authorization: `Bearer ${mcp?.token ?? '<MCP_TOKEN>'}` } } : {}) } } }, null, 2);
 
   return (
     <>

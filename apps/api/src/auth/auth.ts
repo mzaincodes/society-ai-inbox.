@@ -40,10 +40,9 @@ export const CurrentUser = createParamDecorator((_: unknown, ctx: ExecutionConte
 export class AuthController implements OnModuleInit {
   constructor(private readonly prisma: PrismaService) {}
 
-  /** With STAFF_PASSWORD set (public demo), every staff account uses it instead of the published demo123. */
+  /** Every staff account uses STAFF_PASSWORD (public deploys), or the published demo123 when it isn't set. */
   async onModuleInit() {
-    const pw = process.env.STAFF_PASSWORD;
-    if (!pw) return;
+    const pw = process.env.STAFF_PASSWORD || 'demo123';
     const users = await this.prisma.user.findMany({ select: { id: true, passwordHash: true } });
     const stale: string[] = [];
     for (const u of users) if (!(await bcrypt.compare(pw, u.passwordHash))) stale.push(u.id);
@@ -62,6 +61,13 @@ export class AuthController implements OnModuleInit {
   @UseGuards(AuthGuard)
   me(@CurrentUser() user: AuthUser) {
     return user;
+  }
+
+  /** For the MCP page: signed-in staff can copy the token they need for the HTTP MCP endpoint. */
+  @Get('mcp-token')
+  @UseGuards(AuthGuard)
+  mcpToken() {
+    return { token: config.mcpToken || null };
   }
 
   @Get('demo-users')

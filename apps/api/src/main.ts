@@ -11,7 +11,8 @@ async function bootstrap() {
   app.enableCors({ origin: true, credentials: true });
   app.useBodyParser('json', { limit: '5mb' });
   app.enableShutdownHooks();
-  await app.listen(config.port, '0.0.0.0');
+  // No host = IPv6 + IPv4 where available (Railway's private network is IPv6); HOST overrides.
+  await (process.env.HOST ? app.listen(config.port, process.env.HOST) : app.listen(config.port));
   const log = new Logger('Bootstrap');
   log.log(`API listening on http://localhost:${config.port}/api`);
   log.log(`MCP (Streamable HTTP) at http://localhost:${config.port}/api/mcp`);
