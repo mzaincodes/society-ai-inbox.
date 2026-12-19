@@ -18,7 +18,6 @@ COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/eval ./eval
 COPY package.json docker-entrypoint.sh ./
 RUN chmod +x docker-entrypoint.sh && mkdir -p /data/uploads
-VOLUME /data/uploads
 EXPOSE 4000
 ENTRYPOINT ["./docker-entrypoint.sh"]
 CMD ["node", "dist/main.js"]
