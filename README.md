@@ -199,6 +199,26 @@ Quick-tunnel links change if the tunnel containers restart, for example after a 
 
 Set `SEED_ON_START=always` to reset the demo data on every restart.
 
+### Railway (no card needed)
+
+One Railway project holds four services:
+
+| Service | Source | Settings |
+|---|---|---|
+| Postgres | Railway database | — |
+| `api` | this repo, root `/apps/api` | volume at `/data/uploads`, healthcheck `/api/health`, variables below |
+| `web` | this repo, root `/apps/web` | `API_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:4000`, `PORT=3000`, public domain |
+| `chat` | this repo, root `/apps/chat` | `API_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:4000`, `PORT=3001`, public domain |
+
+`api` variables:
+- `DATABASE_URL=${{Postgres.DATABASE_URL}}`
+- `PORT=4000`, `HOST=::`, `UPLOAD_DIR=/data/uploads`, `TZ=Asia/Karachi`
+- `JWT_SECRET=auto` and `MCP_TOKEN=auto`. Both are generated and kept on the volume. The MCP page shows the token to signed-in staff.
+- `PUBLIC_CHAT_URL=https://${{chat.RAILWAY_PUBLIC_DOMAIN}}`
+- `GOOGLE_GENERATIVE_AI_API_KEY` and `STAFF_PASSWORD`, which you add yourself.
+
+If the repo is linked by URL rather than through Railway's GitHub app, a push doesn't redeploy anything. To ship a new commit, change any variable and press **Deploy**.
+
 > **Free-tier note:** Google may use data sent to the free Gemini API to improve its models. The seed data is fictional. Don't send real customer data on the free tier.
 
 ## Repository layout
