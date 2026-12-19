@@ -1,0 +1,17 @@
+{
+  "name": "society-inbox",
+  "private": true,
+  "description": "AI inbox for a housing society — NestJS API + Next.js dashboard + Next.js chatbox",
+  "scripts": {
+    "install:all": "npm --prefix apps/api ci && npm --prefix apps/web ci && npm --prefix apps/chat ci",
+    "db:setup": "npm --prefix apps/api run db:migrate && npm --prefix apps/api run db:seed",
+    "dev:api": "npm --prefix apps/api run dev",
+    "dev:web": "npm --prefix apps/web run dev",
+    "dev:chat": "npm --prefix apps/chat run dev",
+    "build": "npm --prefix apps/api run build && npm --prefix apps/web run build && npm --prefix apps/chat run build",
+    "test": "npm --prefix apps/api test",
+    "eval": "npm --prefix apps/api run build && npm --prefix apps/api run eval",
+    "docker:up": "docker compose up --build -d",
+    "docker:down": "docker compose down"
+  }
+}

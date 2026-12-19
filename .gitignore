@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.next/
+*.tsbuildinfo
+.env
+apps/api/uploads/
+apps/api/eval/.cache/
+.DS_Store
+.env.server
+REQUIREMENTS.md

@@ -1,0 +1,409 @@
+// AI Inbox — PostgreSQL schema
+// Three groups of tables:
+//   1. Reference / business data (plots, people, dealers, installments, payments)
+//   2. Department records — written ONLY when a staff member approves a draft
+//   3. Inbox / AI tables (messages, attachments, agent runs, tool calls, drafts, follow-ups, chat)
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x", "linux-musl-openssl-3.0.x", "linux-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── Staff ─────────────────────────────
+
+model User {
+  id           String     @id @default(cuid())
+  name         String
+  email        String     @unique
+  passwordHash String
+  title        String     @default("Staff")
+  createdAt    DateTime   @default(now())
+  auditLogs    AuditLog[]
+}
+
+// ─────────────────────── Reference / business data ───────────────────────
+
+enum PlotStatus {
+  available
+  booked
+  sold
+}
+
+model Plot {
+  id           String            @id // "A-118"  (Block-Number)
+  block        String
+  number       Int
+  sizeMarla    Int
+  category     String            @default("residential")
+  status       PlotStatus        @default(available)
+  price        Int // list price, PKR
+  street       String?
+  ownerships   Ownership[]
+  installments Installment[]
+  payments     Payment[]
+
+  @@unique([block, number])
+  @@index([block, sizeMarla, status])
+}
+
+model Person {
+  id         String      @id @default(cuid())
+  name       String
+  phone      String?     @unique // E.164 (+923xxxxxxxxx)
+  cnic       String?
+  email      String?
+  createdAt  DateTime    @default(now())
+  ownerships Ownership[]
+}
+
+model Ownership {
+  id       String    @id @default(cuid())
+  plotId   String
+  personId String
+  fromDate DateTime
+  toDate   DateTime?
+  plot     Plot      @relation(fields: [plotId], references: [id])
+  person   Person    @relation(fields: [personId], references: [id])
+
+  @@index([plotId])
+}
+
+model Dealer {
+  id       String    @id @default(cuid())
+  name     String    @unique // agency name e.g. "Rehmat Estate"
+  agents   String[]
+  phone    String?
+  bookings Booking[]
+}
+
+model Installment {
+  id            String    @id @default(cuid())
+  plotId        String
+  seq           Int
+  dueDate       DateTime  @db.Date
+  amount        Int
+  paidAmount    Int       @default(0)
+  paidOn        DateTime? @db.Date // deposit date (what counts for the late-fee rule)
+  postedOn      DateTime? @db.Date // date the bank posted / system recorded it
+  lateFee       Int       @default(0)
+  lateFeeWaived Boolean   @default(false)
+  plot          Plot      @relation(fields: [plotId], references: [id])
+  payments      Payment[]
+
+  @@unique([plotId, seq])
+  @@index([plotId, dueDate])
+}
+
+model Payment {
+  id            String       @id @default(cuid())
+  plotId        String
+  installmentId String?
+  amount        Int
+  depositDate   DateTime     @db.Date
+  postedDate    DateTime?    @db.Date
+  method        String // cash | bank | online | cheque
+  bank          String?
+  reference     String?      @unique
+  source        String       @default("seed")
+  createdAt     DateTime     @default(now())
+  plot          Plot         @relation(fields: [plotId], references: [id])
+  installment   Installment? @relation(fields: [installmentId], references: [id])
+
+  @@index([plotId])
+}
+
+// ───────────────── Department records (written only on approval) ─────────────────
+
+model Booking {
+  id                 String   @id @default(cuid())
+  plotId             String
+  clientName         String
+  clientPhone        String
+  totalPrice         Int
+  tokenAmount        Int
+  tokenMethod        String?
+  planMonths         Int?
+  monthlyInstallment Int?
+  dealerId           String?
+  dealerAgentName    String?
+  notes              String?
+  sourceMessageId    String
+  approvedById       String
+  createdAt          DateTime @default(now())
+  dealer             Dealer?  @relation(fields: [dealerId], references: [id])
+}
+
+model PaymentRecord {
+  id              String    @id @default(cuid())
+  plotId          String?
+  payerName       String?
+  amount          Int
+  depositDate     DateTime? @db.Date
+  method          String?
+  bank            String?
+  reference       String?
+  accountLast4    String?
+  notes           String?
+  sourceMessageId String
+  approvedById    String
+  createdAt       DateTime  @default(now())
+}
+
+model FinanceQuery {
+  id                 String    @id @default(cuid())
+  plotId             String
+  queryType          String
+  claimedPaymentDate DateTime? @db.Date
+  claimedAmount      Int?
+  description        String
+  resolution         String?
+  lateFeeWaived      Boolean   @default(false)
+  sourceMessageId    String
+  approvedById       String
+  createdAt          DateTime  @default(now())
+}
+
+model RecoveryCase {
+  id                String          @id @default(cuid())
+  plotId            String
+  ownerName         String?
+  overdueCount      Int?
+  overdueAmount     Int?
+  notes             String?
+  sourceMessageId   String
+  approvedById      String
+  createdAt         DateTime        @default(now())
+  promises          PromiseToPay[]
+}
+
+model PromiseToPay {
+  id             String       @id @default(cuid())
+  recoveryCaseId String
+  amount         Int?
+  dueDate        DateTime?    @db.Date
+  isApproximate  Boolean      @default(false)
+  description    String?
+  recoveryCase   RecoveryCase @relation(fields: [recoveryCaseId], references: [id], onDelete: Cascade)
+}
+
+model Complaint {
+  id              String    @id @default(cuid())
+  plotId          String?
+  location        String?
+  category        String
+  description     String
+  reportedSince   DateTime? @db.Date
+  priority        String    @default("medium")
+  status          String    @default("open")
+  sourceMessageId String
+  approvedById    String
+  createdAt       DateTime  @default(now())
+}
+
+model Lead {
+  id                String   @id @default(cuid())
+  name              String
+  phone             String
+  source            String?
+  sizeMarla         Int?
+  blockPreference   String?
+  budgetMin         Int?
+  budgetMax         Int?
+  callbackRequested Boolean  @default(false)
+  notes             String?
+  status            String   @default("new")
+  sourceMessageId   String
+  approvedById      String
+  createdAt         DateTime @default(now())
+}
+
+model TransferRequest {
+  id              String   @id @default(cuid())
+  plotId          String
+  fromOwnerName   String?
+  toPersonName    String
+  toPersonCnic    String?
+  toPersonPhone   String?
+  reason          String?
+  notes           String?
+  status          String   @default("submitted")
+  sourceMessageId String
+  approvedById    String
+  createdAt       DateTime @default(now())
+}
+
+model PossessionRequest {
+  id              String    @id @default(cuid())
+  plotId          String
+  ownerName       String?
+  requestedDate   DateTime? @db.Date
+  duesCleared     Boolean?
+  notes           String?
+  status          String    @default("submitted")
+  sourceMessageId String
+  approvedById    String
+  createdAt       DateTime  @default(now())
+}
+
+// ───────────────────────────── Inbox / AI ─────────────────────────────
+
+model Conversation {
+  id          String         @id @default(cuid())
+  senderName  String
+  senderPhone String         @unique
+  senderRole  String         @default("public") // dealer | resident | staff | public
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+  messages    ChatMessage[]
+  inbox       InboxMessage[]
+}
+
+model ChatMessage {
+  id             String        @id @default(cuid())
+  conversationId String
+  direction      String // inbound | outbound
+  kind           String        @default("text") // text | audio | image | system
+  text           String?
+  attachmentId   String?       @unique
+  inboxMessageId String?
+  createdAt      DateTime      @default(now())
+  conversation   Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  attachment     Attachment?   @relation(fields: [attachmentId], references: [id])
+  inboxMessage   InboxMessage? @relation(fields: [inboxMessageId], references: [id])
+
+  @@index([conversationId, createdAt])
+}
+
+model InboxMessage {
+  id                String           @id @default(cuid())
+  channel           String // chat | sms | email | manual | mcp
+  senderName        String?
+  senderContact     String? // phone or email
+  subject           String?
+  body              String?
+  receivedAt        DateTime         @default(now())
+  status            String           @default("processing") // processing | needs_review | needs_info | completed | rejected | failed
+  conversationId    String?
+  language          String?
+  summary           String?
+  transcript        String?
+  imageText         String?
+  injectionDetected Boolean          @default(false)
+  flags             Json             @default("[]")
+  error             String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  conversation      Conversation?    @relation(fields: [conversationId], references: [id])
+  attachments       Attachment[]
+  runs              AgentRun[]
+  proposals         ProposedRecord[]
+  followUps         FollowUp[]
+  chatMessages      ChatMessage[]
+
+  @@index([status, receivedAt])
+}
+
+model Attachment {
+  id             String        @id @default(cuid())
+  inboxMessageId String?
+  kind           String // audio | image | file
+  mimeType       String
+  path           String
+  size           Int
+  originalName   String?
+  sha256         String?
+  extractedText  String?
+  createdAt      DateTime      @default(now())
+  inboxMessage   InboxMessage? @relation(fields: [inboxMessageId], references: [id])
+  chatMessage    ChatMessage?
+}
+
+model AgentRun {
+  id             String           @id @default(cuid())
+  inboxMessageId String
+  model          String
+  promptVersion  String
+  status         String           @default("running") // running | succeeded | failed
+  steps          Int              @default(0)
+  inputTokens    Int?
+  outputTokens   Int?
+  latencyMs      Int?
+  error          String?
+  rawOutput      Json?
+  startedAt      DateTime         @default(now())
+  finishedAt     DateTime?
+  inboxMessage   InboxMessage     @relation(fields: [inboxMessageId], references: [id], onDelete: Cascade)
+  toolCalls      ToolCall[]
+  proposals      ProposedRecord[]
+}
+
+model ToolCall {
+  id         String   @id @default(cuid())
+  runId      String
+  step       Int
+  name       String
+  input      Json
+  output     Json?
+  durationMs Int?
+  createdAt  DateTime @default(now())
+  run        AgentRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+}
+
+model ProposedRecord {
+  id             String       @id @default(cuid())
+  inboxMessageId String
+  runId          String?
+  department     String
+  recordType     String
+  data           Json
+  originalData   Json
+  confidence     Float        @default(0.5)
+  evidence       Json         @default("[]")
+  checks         Json         @default("[]")
+  flags          Json         @default("[]")
+  missingFields  Json         @default("[]")
+  status         String       @default("draft") // draft | needs_info | approved | rejected | superseded
+  rejectReason   String?
+  committedId    String?
+  reviewedById   String?
+  reviewedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  inboxMessage   InboxMessage @relation(fields: [inboxMessageId], references: [id], onDelete: Cascade)
+  run            AgentRun?    @relation(fields: [runId], references: [id])
+
+  @@index([department, status])
+}
+
+model FollowUp {
+  id             String       @id @default(cuid())
+  inboxMessageId String
+  question       String
+  missingFields  Json         @default("[]")
+  status         String       @default("open") // open | answered | closed
+  deliveredVia   String       @default("dashboard") // chat | dashboard
+  answerText     String?
+  answeredBy     String? // "sender" | staff user name
+  answeredAt     DateTime?
+  createdAt      DateTime     @default(now())
+  inboxMessage   InboxMessage @relation(fields: [inboxMessageId], references: [id], onDelete: Cascade)
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  action     String
+  entityType String
+  entityId   String
+  before     Json?
+  after      Json?
+  createdAt  DateTime @default(now())
+  user       User?    @relation(fields: [userId], references: [id])
+
+  @@index([entityType, entityId])
+}

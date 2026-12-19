@@ -1,0 +1,27 @@
+@import 'tailwindcss';
+
+/* Chatbox theme — messaging pattern (ui-ux-pro-max: "Chat & Messaging App": brand primary + bubble contrast + typing grey) */
+@theme {
+  --font-sans: var(--font-fira-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-fira-code), ui-monospace, monospace;
+  --color-brand: #0f766e;
+  --color-brand-dark: #0b3b38;
+  --color-brand-soft: #ccfbf1;
+  --color-out: #d9fdd3; /* my bubble */
+  --color-in: #ffffff; /* their bubble */
+  --color-wall: #efeae2;
+  --color-ink: #0f172a;
+  --color-muted: #64748b;
+  --color-line: #e2e8f0;
+}
+html, body { height: 100%; background: #e9edef; color: var(--color-ink); }
+body { font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; border-radius: 6px; }
+.wall { background-color: var(--color-wall); background-image: radial-gradient(rgb(15 118 110 / 0.06) 1px, transparent 1px); background-size: 18px 18px; }
+@keyframes blink { 0%, 100% { opacity: .3 } 50% { opacity: 1 } }
+.typing span { animation: blink 1.2s infinite; } .typing span:nth-child(2) { animation-delay: .2s } .typing span:nth-child(3) { animation-delay: .4s }
+@keyframes rec { 0%, 100% { transform: scale(1) } 50% { transform: scale(1.25) } }
+.rec-dot { animation: rec 1s infinite; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+.scroll-thin::-webkit-scrollbar { width: 8px } .scroll-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px }
