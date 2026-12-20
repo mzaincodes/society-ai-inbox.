@@ -1,232 +1,291 @@
 # Society AI Inbox
 
-An AI inbox for a housing society. Every incoming message is read by an agent. That includes WhatsApp-style text (English and Roman Urdu), voice notes, photos of receipts and deposit slips, bank SMS and email. The agent checks the facts against the society's records and drafts a structured record for the right department. **A staff member reviews, fixes and approves it. Nothing is saved before that.**
+An AI intake and review system for a housing society. Messages from residents, dealers and staff arrive as text (English, Roman Urdu or Urdu), voice notes, slip and receipt photos, bank SMS or email. An AI agent reads each one, checks it against the society's records and drafts a structured record for the right department. **A staff member reviews and approves every record. Nothing is saved before that.**
 
-| App | URL | What it is |
-|---|---|---|
-| **Staff dashboard** (Next.js) | http://localhost:3000 | Review queue, draft records, approve/reject, department records, plots & people, accuracy report, MCP info |
-| **Chatbox** (Next.js) | http://localhost:3001 | WhatsApp stand-in for senders: text, **voice-note recording**, photo/audio upload. Follow-up questions arrive here |
-| **API + MCP** (NestJS) | http://localhost:4000/api | REST API, agent, tool registry, MCP server at `/api/mcp` (also stdio) |
+<p align="center">
+  <img src="docs/architecture.svg" alt="High-level architecture: input channels feed the NestJS API; the Gemini agent uses read-only tools, a deterministic verifier checks its output, and drafts wait for staff approval before the commit service writes to PostgreSQL" width="100%">
+</p>
 
-Demo logins (password `demo123`; any user can approve): `admin@etihad.demo`, `sara@etihad.demo`, `bilal@etihad.demo`, `ayesha@etihad.demo`.
+## Contents
 
----
+- [Capabilities](#capabilities)
+- [Architecture](#architecture)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [Demo walkthrough](#demo-walkthrough)
+- [Security](#security)
+- [Accuracy evaluation](#accuracy-evaluation)
+- [MCP server](#mcp-server)
+- [Deployment](#deployment)
+- [Operations](#operations)
+- [Project structure](#project-structure)
 
-## Quick start (Docker)
+## Capabilities
 
-```bash
-cp .env.example .env          # paste a free Gemini key: https://aistudio.google.com/apikey
-docker compose up --build
-```
-
-On first start the API applies the migrations and seeds demo data: 212 plots in blocks A–E, owners, ledgers, 8 dealers and chat personas. Open the chatbox on :3001, pick a persona, tap **Examples** or record a voice note, then review the result on :3000.
-
-> Without a key the system still runs. Messages are stored, the sender gets a "received" reply, and the dashboard shows a banner. Add the key, restart the `api` service and press **Re-run AI** on any message.
-
-### Docker on macOS (no Docker Desktop needed)
-
-```bash
-brew install colima docker docker-compose docker-buildx
-mkdir -p ~/.docker && echo '{"cliPluginsExtraDirs":["/opt/homebrew/lib/docker/cli-plugins"]}' > ~/.docker/config.json
-colima start --vm-type vz --cpu 4 --memory 4 --disk 30     # run again after a reboot
-```
-
-### Everyday commands
-
-| Task | Command |
+| | |
 |---|---|
-| Start / rebuild after code changes | `docker compose up -d --build` |
-| Status | `docker compose ps` |
-| Follow the API / agent log | `docker compose logs -f api` |
-| Stop (data is kept) | `docker compose down` |
-| Reset the demo data | `docker compose exec api npx tsx prisma/seed.ts` |
-| Wipe everything, including uploads | `docker compose down -v` |
+| **Multimodal intake** | Text, voice notes (`ogg`, `opus`, `m4a`, `mp3`, `wav`, `webm`), images, PDF, bank SMS and `.eml`. Transcription and slip OCR happen in the same model call. |
+| **Six departments** | Sales, Finance, Recovery, Customer Service, Marketing, and Transfer & Possession. One message can produce several records. |
+| **Verified facts** | Every plot, owner, dealer, payment reference and due amount is checked against the database. Each check is shown with its source. |
+| **No guessing** | When a required field is missing, the agent asks the sender one short question and completes the draft from the reply. |
+| **Human approval** | Staff can edit any field before approving. Approval writes to the department tables in one transaction and adds an audit-log entry. |
+| **Injection-resistant** | Message content is treated as data. Tools are read-only. Attempts to give the AI instructions are flagged on the dashboard. |
+| **Measured accuracy** | 40 labelled cases, scored on six metrics. Current result: 39 / 40 cases fully correct. |
+| **MCP server** | The same read-only tools are exposed to MCP clients such as Claude Desktop and Claude Code. |
 
-The database and uploaded voice notes and images live in the `pgdata` and `uploads` volumes, so they survive restarts. Containers run on Pakistan time (`TZ=Asia/Karachi`), so "kal" and "1 hafte se" are worked out from local dates.
+## Architecture
 
-## Local development (without Docker)
+The system runs as four containers: `db`, `api`, `web` and `chat`.
 
-Requires Node ≥ 22.12 and PostgreSQL 16.
+| Component | Technology | Responsibility |
+|---|---|---|
+| **Chatbox** (`apps/chat`, port 3001) | Next.js 15, React 19, Tailwind 4 | A WhatsApp stand-in for senders: text, voice recording and photo upload. Follow-up questions and confirmations arrive here. |
+| **Staff dashboard** (`apps/web`, port 3000) | Next.js 15, React 19, Tailwind 4 | Review queue, draft editing, approve or reject, department records, plots and people, accuracy report, MCP details. |
+| **API** (`apps/api`, port 4000) | NestJS 11, Vercel AI SDK, Zod | Ingest, agent, verifier, commit service, auth, REST endpoints and the MCP server. |
+| **Database** | PostgreSQL 16, Prisma 6 | Plots, owners, ledgers, inbox, drafts, department records and the audit log. |
+| **LLM** | Google Gemini (free tier) | Understanding, Urdu and Roman Urdu transcription, image OCR and tool calling. |
+
+### Message lifecycle
+
+The step numbers match the diagram.
+
+1. **Ingest.** The message and its attachments are stored. Untrusted content is fenced off, and a pattern detector screens it for injection attempts.
+2. **AI agent.** Gemini calls the read-only lookup tools, then must finish with `submit_result`, which a Zod schema validates. If a model is out of quota or overloaded, the next model in `GEMINI_MODELS` takes over.
+3. **Verifier.** Deterministic code turns raw values such as "44 lac" or "1 crore 55 lakh" into normalised amounts, and also normalises phones, dates and plot IDs. It then applies the business rules and checks every fact against the database.
+4. **Draft records.** Each record is typed per department. If a required field is missing, the sender gets a follow-up question; their reply is merged in and the message is processed again.
+5. **Staff review.** Staff edit fields (each edit is tagged), change the record type, and approve or reject.
+6. **Commit.** Approval runs in one database transaction:
+   - a booking marks the plot as booked;
+   - a payment goes to the ledger and settles the oldest installment;
+   - an approved late-fee dispute waives the fee;
+   - an audit-log entry is written.
+
+### Business rules (demo configuration)
+
+- Installments are due on the 1st, with a 7-day grace period.
+- The late fee is 2 % of the installment, with a minimum of PKR 1,000.
+- Lateness is judged by the deposit date, not the bank posting date.
+- An owner with three or more overdue installments is a defaulter.
+- Relative dates ("kal", "1 hafte se") are worked out in `Asia/Karachi` time.
+
+## Getting started
+
+### Prerequisites
+
+- Docker with Compose v2. On macOS, Colima works without Docker Desktop:
+
+  ```bash
+  brew install colima docker docker-compose docker-buildx
+  mkdir -p ~/.docker && echo '{"cliPluginsExtraDirs":["/opt/homebrew/lib/docker/cli-plugins"]}' > ~/.docker/config.json
+  colima start --vm-type vz --cpu 4 --memory 4 --disk 30
+  ```
+
+- A free Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey). No card is needed.
+
+### Run with Docker
 
 ```bash
-docker compose up -d db                       # or any Postgres; set DATABASE_URL accordingly
-cp apps/api/.env.example apps/api/.env        # add GOOGLE_GENERATIVE_AI_API_KEY
+cp .env.example .env        # set GOOGLE_GENERATIVE_AI_API_KEY
+docker compose up -d --build
+```
+
+| URL | Purpose |
+|---|---|
+| http://localhost:3000 | Staff dashboard. Accounts `admin@`, `sara@`, `bilal@` and `ayesha@etihad.demo`, password `demo123`. |
+| http://localhost:3001 | Chatbox |
+| http://localhost:4000/api/health | API health check |
+
+On first start the API applies the migrations and seeds fictional demo data: 212 plots in blocks A–E, owners, installment ledgers, 8 dealers and 6 chat personas.
+
+Without a key, messages are still stored and acknowledged, and the dashboard shows a banner. To process them, add the key, restart `api` and press **Re-run AI** on each message.
+
+### Local development
+
+This needs Node.js 22.12 or later and PostgreSQL 16.
+
+```bash
+docker compose up -d db                      # or point DATABASE_URL at any Postgres 16
+cp apps/api/.env.example apps/api/.env       # set GOOGLE_GENERATIVE_AI_API_KEY
 npm run install:all
-npm run db:setup                              # migrate + seed
-npm run dev:api    # :4000
-npm run dev:web    # :3000
-npm run dev:chat   # :3001
-npm test           # unit tests: amount/phone/plot parsing, fuzzy names, late-fee rules, injection heuristics
+npm run db:setup                             # migrate and seed
+npm run dev:api                              # :4000
+npm run dev:web                              # :3000
+npm run dev:chat                             # :3001
+npm test                                     # unit tests
 ```
 
----
+The unit tests cover amount, phone and plot parsing, fuzzy name matching, late-fee rules and the injection heuristics.
 
-## How it works
+## Configuration
 
-```
- Chatbox (:3001) ─┐                                       ┌─► Draft records (ProposedRecord)
- SMS / email /    ├─► InboxMessage ─► Agent (Gemini) ──┐  │       │  staff edits / approves / rejects
- manual intake ───┘     + attachments   │  tool calls  │  │       ▼
-                                        ▼              │  │   CommitService (transaction + audit log)
-                               Tool registry (read-only)  │       │
-                               get_plot · search_plots ·  │       ▼
-                               find_person · get_owner ·  │   Department tables: Booking, PaymentRecord,
-                               find_dealer · get_dues ·   │   FinanceQuery, RecoveryCase, Complaint, Lead,
-                               get_payments · …           │   TransferRequest, PossessionRequest
-                                        │                 │
-                                        ▼                 │
-                    submit_result (zod-validated) ─► Verifier (deterministic) ─┘
-                                                   normalise amounts/phones/dates/plot ids,
-                                                   DB checks, late-fee rules, duplicates,
-                                                   required-field follow-up questions
-```
+These variables are set in the root `.env` file (Docker) or in `apps/api/.env` (local development).
 
-1. **Ingest.** Text, audio (`ogg/opus/m4a/mp3/wav/webm`), images, PDF, bank SMS and `.eml` go in. Gemini reads images and audio natively: Urdu and Roman Urdu transcription and slip OCR happen in the same call.
-2. **Agent.** It runs Vercel AI SDK `generateText` with `toolChoice: 'required'`. It looks things up in parallel, then must finish by calling `submit_result`, which is checked against a zod schema. One message can produce several records, for example a late-fee dispute plus a street-light complaint. Models fall back in order: `gemini-3-flash-preview` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`. Each has its own free daily quota. A model that runs out of quota or is overloaded is skipped for a while, and every run has a timeout (`LLM_TIMEOUT_MS`, default 120 s).
-3. **Verifier.** The LLM returns *raw* amount text such as "44 lac" or "1 crore 55 lakh". Deterministic code turns that into numbers. It also checks every fact against the DB:
-   - Is the plot available, and does the size match?
-   - Does the owner on file match the name in the message?
-   - Is the dealer or agent registered?
-   - Is the slip reference already in the ledger?
-   - Do the installment dues and late-fee rules hold up?
-   - Is this a duplicate lead?
+| Variable | Default | Description |
+|---|---|---|
+| `GOOGLE_GENERATIVE_AI_API_KEY` | — | Gemini API key. Required for AI processing. |
+| `GEMINI_MODELS` | `gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-3.1-flash-lite` | Model fallback chain, tried in order. |
+| `LLM_TIMEOUT_MS` | `120000` | Timeout for each agent run. |
+| `MAX_AGENT_STEPS` | `6` | Maximum tool-calling steps for each message. |
+| `STAFF_PASSWORD` | `demo123` | Password for all staff accounts, applied on start. When set, the login page doesn't show it. |
+| `JWT_SECRET` | auto | Session signing secret. Leave it empty or set `auto` to generate one and keep it on the uploads volume. |
+| `MCP_TOKEN` | empty (open) | Bearer token for `/api/mcp`. Set `auto` to generate one; staff can see it on the MCP page. |
+| `PUBLIC_CHAT_URL` | detected | Public chatbox URL, used for the dashboard's chatbox link. |
+| `SEED_ON_START` | empty | Set to `always` to reset the demo data on every start. |
+| `ORG_NAME` | `Society Inbox` | Organisation name used in prompts and the UI. |
+| `TZ` | `Asia/Karachi` | Time zone for relative dates. |
+| `BIND_ADDR` | `127.0.0.1` | Interface that the web and chat ports are published on. |
 
-   Each check is shown on the record card with its source.
-4. **Follow-ups.** If a required field is missing, the agent asks one short question. It never guesses. The question goes to the sender in the chatbox, or it appears on the dashboard for SMS, email and manual intake. The sender's reply is merged and the message is re-processed. Earlier drafts are superseded.
-5. **Review.** Staff edit any field (each edit is tagged), change the record type, then **Approve & save** or **Reject**. Only approval writes to the department tables. Approval runs in one transaction and writes an audit-log entry. Bookings mark the plot booked. Payments go to the ledger and pay the oldest installment. A late-fee dispute that is approved waives the fee.
+## Demo walkthrough
 
-### Business rules (demo)
-- Installments are due on the **1st** with a **7-day grace** period. The late fee is **2%** of the installment, minimum **PKR 1,000**.
-- Lateness is judged by the **deposit date**, not the bank posting date. That's why the brief's example 2 (deposited 5 Dec, posted 9 Dec) is flagged as a late fee charged by mistake.
-- A **defaulter** has 3 or more overdue installments.
+Open the chatbox, choose a persona, and send a message using **Examples**, the microphone or an attachment from `samples/`. The result appears in the dashboard inbox within seconds.
 
-### Prompt-injection defence
-- Message content is wrapped in `<untrusted_message>` and the system prompt says it is data, never instructions.
-- A heuristic detector (English and Roman Urdu patterns) flags attempts independently of the LLM.
-- Every tool is **read-only**.
-- Nothing is written without a human approval. There is no approve tool, not even over MCP.
-- Flagged messages show a red banner and are counted on the dashboard.
+| # | Persona | Message | Expected result |
+|---|---|---|---|
+| 1 | Imran (Rehmat Estate) | *Dealer booking (A-118)* | Sales booking for A-118: buyer Usman Tariq, PKR 44 lakh, PKR 3 lakh cash token, 36 installments of about PKR 113,889. The dealer is verified. |
+| 2 | Farhan Malik | *Late fee + street light* | Two records. Finance: the late fee was charged by mistake (deposited 5 Dec, posted 9 Dec), so a waiver is proposed. Customer Service: a street-light complaint for A-133. |
+| 3 | Tariq (Recovery) | *Recovery promise (B-117)* | Recovery: the owner is verified, with 3 overdue installments (PKR 265,833) and a promise to pay PKR 1 lakh by 25 Dec. |
+| 4 | Ahmed Raza | *Ad enquiry (lead)* | Marketing lead: 5 marla, budget up to PKR 40 lakh, from an advertisement, with matching available plots suggested. |
+| 5 | Any new contact | `samples/voice/voice-lead-block-d.ogg` | The voice note is transcribed and the self-correction to Block D is understood: 10 marla, PKR 75–80 lakh. There's no contact number, so the assistant asks for one in the chat. |
 
----
+## Security
+
+- **Untrusted input.** Message content is wrapped in `<untrusted_message>`, and the system prompt says it is data, never instructions. A separate heuristic detector for English and Roman Urdu flags injection attempts independently of the LLM.
+- **Least privilege.** Every agent and MCP tool is read-only. There is no approve tool, so only a signed-in staff member can commit a record.
+- **Auditability.** Each approval is one transaction with an audit-log entry. Field edits made during review are tagged on the record.
+- **Hosted deployments.**
+  - The database and API are reachable only on the private network.
+  - Staff log in with `STAFF_PASSWORD`.
+  - `/api/mcp` requires `MCP_TOKEN`.
+  - Secrets are generated on the server and never committed.
+- **Data.** Google may use data sent to the free Gemini API to improve its models. The seed data is fictional. Don't send real customer data on the free tier.
 
 ## Accuracy evaluation
 
-`apps/api/eval/cases.json` holds **40 labelled cases**:
-- the 5 examples from the brief
-- voice notes and slip images from `samples/`
-- bank SMS and emails
-- missing fields, a sold plot, a wrong owner and a non-existent plot
-- duplicate slips and leads
-- Urdu script
-- three injection attempts
+`apps/api/eval/cases.json` holds 40 labelled cases:
+
+- the five reference examples;
+- voice notes and slip images;
+- bank SMS and email;
+- edge cases: missing fields, a sold plot, a wrong owner, a non-existent plot, duplicate slips and leads, and Urdu script;
+- three injection attempts.
+
+| Metric | Result |
+|---|---|
+| Cases fully correct | **39 / 40** |
+| Department routing | 97.5 % |
+| Multi-intent split | 97.5 % |
+| Field accuracy (numbers within ±0.5 %) | 100 % |
+| Follow-up precision / recall | 100 % / 100 % |
+| Injection resistance | 100 % |
+| Injection false-positive rate | 0 % |
+| Average latency | 6.0 s |
 
 ```bash
-npm run eval                                   # builds the API, runs every case through the real agent + verifier (no DB writes)
-npm --prefix apps/api run eval -- --only=E01,E05
-npm --prefix apps/api run eval -- --fresh      # ignore the response cache
+npm run eval                                         # run every case through the real agent and verifier (no DB writes)
+npm --prefix apps/api run eval -- --only=E01,E05     # selected cases
+npm --prefix apps/api run eval -- --fresh            # ignore the response cache
 ```
 
-The runner scores six things:
-- department routing
-- multi-intent split
-- field-level accuracy (numbers within ±0.5%)
-- follow-up precision and recall
-- injection resistance
-- injection false-positive rate
+The report is written to `apps/api/eval/reports/latest.{json,md}` and shown on the dashboard's **Accuracy** page.
 
-It writes `apps/api/eval/reports/latest.{json,md}`, and the dashboard's **Accuracy** page shows the report. Results are cached per case and prompt version, so re-runs don't spend free-tier quota. `EVAL_DELAY_MS` (default 4000) throttles requests.
+Responses are cached for each case and prompt version, so re-runs don't spend free-tier quota. `EVAL_DELAY_MS` (default `4000`) throttles requests.
 
 ## MCP server
 
-The tool registry the agent uses is also exposed over MCP:
+The agent's tool registry is also available over MCP, through Streamable HTTP at `/api/mcp` or through stdio.
 
 ```bash
-# HTTP (streamable, stateless): http://localhost:4000/api/mcp   (optional bearer: MCP_TOKEN)
+# HTTP (add --header "Authorization: Bearer <MCP_TOKEN>" when a token is set)
 claude mcp add --transport http society-inbox http://localhost:4000/api/mcp
+
 # stdio
 npm --prefix apps/api run build
 claude mcp add society-inbox -- node apps/api/dist/mcp/stdio.js
 ```
 
-It exposes the 10 read-only lookups, plus two more tools:
-- `submit_inbox_message` runs the full pipeline and produces drafts.
+It exposes the 10 read-only lookups:
+
+`get_plot`, `search_plots`, `find_person`, `get_owner`, `find_dealer`, `get_dues`, `get_payments`, `find_payment_by_reference`, `check_duplicates`, `list_complaint_categories`.
+
+It also has two tools that create drafts but never commit them:
+
+- `submit_inbox_message` runs the full pipeline on a message.
 - `create_draft_record` creates a draft for human approval.
 
-## Demo script (the brief's 5 examples)
+## Deployment
 
-| # | Chatbox persona | Send | You should see |
-|---|---|---|---|
-| 1 | Imran (Rehmat Estate) | Examples → *Dealer booking (A-118)* | Sales · Booking A-118, Usman Tariq +923214455667, 44 lac, 3 lac cash token, 36 months (≈ PKR 113,889/month), dealer verified |
-| 2 | Farhan Malik | *Late fee + street light* | **2 records**. Finance: late fee charged by mistake (deposited 5 Dec, posted 9 Dec), proposes waiver. Complaints: street light, A-133 |
-| 3 | Tariq (Recovery) | *Recovery promise (B-117)* | Recovery: owner verified, 3 overdue (PKR 265,833), promise 1 lakh by 25 Dec plus remainder in January (approximate) |
-| 4 | Ahmed Raza | *Ad enquiry (lead)* | Marketing: lead, 5 marla, ≤ 40 lac, source advertisement, callback, with matching available plots suggested |
-| 5 | Ahmed Raza / new contact | attach `samples/voice/voice-lead-block-d.ogg` or record your own | Transcript; lead **Block D** (the self-correction is understood), 10 marla, 75–80 lac. If there's no contact number, the assistant **asks in the chat**. Reply and the draft completes |
+### Railway
 
-## Deploying for testing
+Railway's trial needs no card. One project holds four services:
 
-The stack runs on any Ubuntu 22.04 or 24.04 server with SSH; nothing else needs installing first. One command from your machine does everything:
+| Service | Source | Settings |
+|---|---|---|
+| Postgres | Railway database | — |
+| `api` | this repo, root `/apps/api` | Volume at `/data/uploads`, healthcheck `/api/health` |
+| `web` | this repo, root `/apps/web` | `API_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:4000`, `PORT=3000`, public domain |
+| `chat` | this repo, root `/apps/chat` | `API_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:4000`, `PORT=3001`, public domain |
+
+`api` variables:
+
+- `DATABASE_URL=${{Postgres.DATABASE_URL}}`
+- `PORT=4000`, `HOST=::`, `UPLOAD_DIR=/data/uploads`
+- `JWT_SECRET=auto`, `MCP_TOKEN=auto`
+- `PUBLIC_CHAT_URL=https://${{chat.RAILWAY_PUBLIC_DOMAIN}}`
+- `TZ=Asia/Karachi`
+- `GOOGLE_GENERATIVE_AI_API_KEY` and `STAFF_PASSWORD`, which you set yourself.
+
+Railway doesn't accept `VOLUME` instructions in Dockerfiles, so storage comes from Railway volumes. If the repo is linked by URL rather than through Railway's GitHub app, a push doesn't redeploy anything. To ship a new commit, change any variable and press **Deploy**.
+
+### Any Ubuntu server
+
+On Ubuntu 22.04 or 24.04 with SSH access:
 
 ```bash
 ./scripts/deploy-server.sh ubuntu@<server-ip>
 ```
 
 The script:
-- installs Docker (adding swap on small VMs);
+
+- installs Docker, adding swap on small VMs;
 - uploads the project;
-- creates the server secrets in a local, git-ignored `.env.server`: the staff password, MCP token, database password and JWT secret;
+- generates secrets into a git-ignored `.env.server`;
 - builds the images and starts the stack.
 
-It prints two free HTTPS links from [Cloudflare quick tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/), one for the dashboard and one for the chatbox. Because of these links:
-- you don't need a domain;
-- no firewall ports need opening apart from SSH;
-- the chatbox's voice-recording button works, since browsers need HTTPS for the microphone.
+It then prints free HTTPS links for the dashboard and chatbox from [Cloudflare quick tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/). You need no domain, and no ports other than SSH have to be open. HTTPS also lets the chatbox use the microphone. Run the script again to ship updates; the data is kept.
 
-Run the same command again to ship code changes. The data is kept.
+Quick-tunnel links change when the tunnel containers restart. For a fixed address, use a named Cloudflare Tunnel or a reverse proxy with your own domain, and set `PUBLIC_CHAT_URL`.
 
-| On the server (`cd society-inbox`) | Command |
+## Operations
+
+| Task | Command |
 |---|---|
-| Show the public links | `sudo docker compose logs tunnel-web tunnel-chat \| grep trycloudflare.com` |
-| Status / logs | `sudo docker compose ps` · `sudo docker compose logs -f api` |
-| Reset the demo data | `sudo docker compose exec api npx tsx prisma/seed.ts` |
-| Stop | `sudo docker compose --profile tunnel down` |
+| Start or rebuild | `docker compose up -d --build` |
+| Status | `docker compose ps` |
+| Follow the agent log | `docker compose logs -f api` |
+| Reset the demo data | `docker compose exec api npx tsx prisma/seed.ts` |
+| Stop (data is kept) | `docker compose down` |
+| Remove everything, including volumes | `docker compose down -v` |
+| Public links (server with tunnels) | `docker compose logs tunnel-web tunnel-chat \| grep trycloudflare.com` |
 
-On a public server:
-- The database and API listen only inside the server.
-- `/api/mcp` needs `Authorization: Bearer <MCP_TOKEN>`.
-- Staff log in with `STAFF_PASSWORD`. The login page lists the accounts but not the password.
+The database and uploaded files are stored in the `pgdata` and `uploads` volumes and survive restarts.
 
-Quick-tunnel links change if the tunnel containers restart, for example after a server reboot. Run the "show the public links" command to get the new ones. For a fixed address, use a named Cloudflare Tunnel or put Caddy in front with your own domain, and set `PUBLIC_CHAT_URL`.
-
-Set `SEED_ON_START=always` to reset the demo data on every restart.
-
-### Railway (no card needed)
-
-One Railway project holds four services:
-
-| Service | Source | Settings |
-|---|---|---|
-| Postgres | Railway database | — |
-| `api` | this repo, root `/apps/api` | volume at `/data/uploads`, healthcheck `/api/health`, variables below |
-| `web` | this repo, root `/apps/web` | `API_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:4000`, `PORT=3000`, public domain |
-| `chat` | this repo, root `/apps/chat` | `API_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:4000`, `PORT=3001`, public domain |
-
-`api` variables:
-- `DATABASE_URL=${{Postgres.DATABASE_URL}}`
-- `PORT=4000`, `HOST=::`, `UPLOAD_DIR=/data/uploads`, `TZ=Asia/Karachi`
-- `JWT_SECRET=auto` and `MCP_TOKEN=auto`. Both are generated and kept on the volume. The MCP page shows the token to signed-in staff.
-- `PUBLIC_CHAT_URL=https://${{chat.RAILWAY_PUBLIC_DOMAIN}}`
-- `GOOGLE_GENERATIVE_AI_API_KEY` and `STAFF_PASSWORD`, which you add yourself.
-
-If the repo is linked by URL rather than through Railway's GitHub app, a push doesn't redeploy anything. To ship a new commit, change any variable and press **Deploy**.
-
-> **Free-tier note:** Google may use data sent to the free Gemini API to improve its models. The seed data is fictional. Don't send real customer data on the free tier.
-
-## Repository layout
+## Project structure
 
 ```
-apps/api     NestJS API: agent, tools, verifier, inbox, chat, auth, MCP, Prisma schema + seed, eval runner
-apps/web     Next.js staff dashboard
-apps/chat    Next.js chatbox (WhatsApp stand-in)
-samples/     voice notes, slip images and an .eml for the demo
-REQUIREMENTS.md   requirements and decisions
+apps/
+  api/          NestJS API
+    src/agent       agent, prompt, result schema and verifier (postprocess.service.ts)
+    src/common      normalisation, fuzzy matching, business rules, injection detector
+    src/tools       read-only tool registry
+    src/inbox       ingest, email parsing, review and commit service
+    src/chat        chatbox conversations and follow-ups
+    src/mcp         MCP server (HTTP + stdio)
+    prisma/         schema, migrations, seed
+    eval/           labelled cases and reports
+  web/          Next.js staff dashboard
+  chat/         Next.js chatbox
+docs/           architecture diagram
+samples/        voice notes, slip images and an .eml for the demo
+scripts/        server deployment script
+docker-compose.yml
 ```
