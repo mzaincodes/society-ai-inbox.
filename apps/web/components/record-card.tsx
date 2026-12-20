@@ -1,8 +1,8 @@
 'use client';
-import { useMemo, useState } from 'react';
-import { AlertCircle, AlertTriangle, Check, CheckCircle2, Info, Plus, Quote, Save, ShieldCheck, Trash2, XCircle } from 'lucide-react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { AlertCircle, AlertTriangle, Check, CheckCircle2, Info, Pencil, Plus, Save, ShieldCheck, Trash2, XCircle } from 'lucide-react';
 import { api } from '@/lib/api';
-import { DEPT_LABEL, DEPT_TONE, STATUS_META, lac } from '@/lib/format';
+import { DEPT_LABEL, DEPT_TONE, STATUS_META, date, humanize, lac, pkr } from '@/lib/format';
 import { Badge, Button, Card, Field, Input, Modal, Select, Textarea, cx } from './ui';
 import { useToast } from './toast';
 
@@ -23,23 +23,42 @@ const CHECK_ICON = {
   error: <XCircle className="size-4 text-danger" aria-hidden />,
 } as const;
 
-function ConfidenceMeter({ value }: { value: number }) {
-  const pct = Math.round(value * 100);
-  const tone = pct >= 80 ? 'bg-ok' : pct >= 55 ? 'bg-amber-500' : 'bg-danger';
-  return (
-    <div className="flex items-center gap-2" title="AI confidence after database checks">
-      <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200" role="meter" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Confidence">
-        <div className={cx('h-full rounded-full', tone)} style={{ width: `${pct}%` }} />
-      </div>
-      <span className="num text-xs text-muted">{pct}%</span>
-    </div>
-  );
+const isBlank = (v: any) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+const money = (n: number) => (n >= 100_000 ? lac(n) : pkr(n));
+
+/** A field value as staff should read it: 40 lac, 25 Dec 2026, Yes, Bank deposit… */
+function displayValue(f: FieldDef, v: any): ReactNode {
+  switch (f.type) {
+    case 'money':
+      return typeof v === 'number' ? money(v) : String(v);
+    case 'date':
+      return date(v);
+    case 'boolean':
+      return v ? 'Yes' : 'No';
+    case 'select':
+      return v === 'whatsapp' ? 'WhatsApp' : humanize(String(v));
+    case 'promises':
+      return (
+        <ul className="space-y-0.5">
+          {(v as any[]).map((p, i) => (
+            <li key={i}>
+              {typeof p.amount === 'number' ? money(p.amount) : p.description ?? 'Payment'}
+              {p.dueDate ? ` by ${date(p.dueDate)}` : ''}
+              {p.isApproximate ? <span className="text-muted"> (approx.)</span> : null}
+            </li>
+          ))}
+        </ul>
+      );
+    default:
+      return String(v);
+  }
 }
 
 export function RecordCard({ proposal, recordTypes, onChanged }: { proposal: any; recordTypes: Record<string, { label: string; department: string; fields: FieldDef[] }>; onChanged: () => void }) {
   const toast = useToast();
   const def = recordTypes[proposal.recordType];
   const [data, setData] = useState<Record<string, any>>(proposal.data ?? {});
+  const [editing, setEditing] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState<'' | 'save' | 'approve' | 'reject' | 'type'>('');
   const [errors, setErrors] = useState<string[]>([]);
@@ -59,11 +78,19 @@ export function RecordCard({ proposal, recordTypes, onChanged }: { proposal: any
     setErrors([]);
   };
 
+  function cancelEdit() {
+    setData(proposal.data ?? {});
+    setDirty(false);
+    setErrors([]);
+    setEditing(false);
+  }
+
   async function save() {
     setBusy('save');
     try {
       await api(`/proposals/${proposal.id}`, { method: 'PATCH', json: { data } });
       setDirty(false);
+      setEditing(false);
       toast.push({ tone: 'ok', title: 'Changes saved' });
       onChanged();
     } catch (e: any) {
@@ -83,6 +110,7 @@ export function RecordCard({ proposal, recordTypes, onChanged }: { proposal: any
     } catch (e: any) {
       const list = e.details?.errors ?? [e.message];
       setErrors(list);
+      setEditing(true); // open the form so the missing details can be filled in
       toast.push({ tone: 'error', title: 'Approval blocked', detail: list.join(' · ') });
     } finally {
       setBusy('');
@@ -118,23 +146,110 @@ export function RecordCard({ proposal, recordTypes, onChanged }: { proposal: any
 
   if (!def) return null;
 
+  const missingFields = def.fields.filter((f) => missing.includes(f.key) && isBlank(data[f.key]));
+  const problems = checks.filter((c) => c.level === 'warn' || c.level === 'error');
+  const notes = checks.filter((c) => c.level !== 'warn' && c.level !== 'error');
+  const shown = def.fields.filter((f) => (!isBlank(data[f.key]) && !(f.type === 'boolean' && data[f.key] === false)) || missingFields.includes(f));
+  const lowConfidence = !locked && (proposal.confidence ?? 1) < 0.7;
+
   return (
     <Card className={cx('overflow-hidden', proposal.status === 'superseded' && 'opacity-60')}>
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-surface-2 px-4 py-2.5">
+      {/* title */}
+      <div className="flex flex-wrap items-center gap-2 px-5 pt-4">
         <span className={cx('rounded-md px-2 py-0.5 text-xs font-semibold ring-1 ring-inset', DEPT_TONE[proposal.department])}>{DEPT_LABEL[proposal.department] ?? proposal.department}</span>
-        <h3 className="text-sm font-semibold">{def.label}</h3>
-        <Badge tone={st.tone as any} dot>{st.label}</Badge>
-        {missing.length > 0 && !locked && <Badge tone="warn">{missing.length} missing</Badge>}
-        <div className="ml-auto"><ConfidenceMeter value={proposal.confidence ?? 0.5} /></div>
+        <h3 className="text-[15px] font-semibold text-ink">{def.label}</h3>
+        <div className="ml-auto flex items-center gap-2">
+          {lowConfidence && <Badge tone="warn">Low confidence</Badge>}
+          {locked && <Badge tone={st.tone as any} dot>{st.label}</Badge>}
+        </div>
       </div>
 
-      {checks.length > 0 && (
-        <ul className="grid gap-1.5 border-b border-line px-4 py-3 sm:grid-cols-2" aria-label="Database checks">
-          {checks.map((c, i) => (
-            <li key={i} className="flex items-start gap-2 text-[13px]">
+      {/* things that need attention */}
+      {!locked && (missingFields.length > 0 || problems.length > 0) && (
+        <div className="mx-5 mt-3 space-y-1.5 rounded-lg border border-amber-200 bg-warn-soft/60 px-3.5 py-2.5 text-[13px]" role="note" aria-label="Needs attention">
+          {missingFields.length > 0 && (
+            <p className="flex items-start gap-2 text-amber-900">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+              <span><span className="font-medium">Missing:</span> {missingFields.map((f) => f.label).join(', ')}. Ask the sender or fill it in.</span>
+            </p>
+          )}
+          {problems.map((c, i) => (
+            <p key={i} className="flex items-start gap-2">
+              <span className="mt-0.5 shrink-0">{CHECK_ICON[c.level as keyof typeof CHECK_ICON]}</span>
+              <span className={c.level === 'error' ? 'text-danger' : 'text-amber-900'}>
+                <span className="font-medium">{c.label}</span>
+                {c.detail && <span className="text-muted"> · {c.detail}</span>}
+              </span>
+            </p>
+          ))}
+        </div>
+      )}
+
+      {editing && !locked ? (
+        /* ─── edit form ─── */
+        <div className="space-y-4 px-5 py-4">
+          <Field label="Record type" htmlFor={`${proposal.id}-type`} hint="Move this to another department if the AI chose the wrong one.">
+            <Select id={`${proposal.id}-type`} value={proposal.recordType} onChange={(e) => changeType(e.target.value)} disabled={!!busy}>
+              {Object.entries(recordTypes).map(([k, v]) => (
+                <option key={k} value={k}>{DEPT_LABEL[v.department]} · {v.label}</option>
+              ))}
+            </Select>
+          </Field>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {def.fields.map((f) => {
+              const isMissing = missing.includes(f.key) && isBlank(data[f.key]);
+              const wide = f.type === 'textarea' || f.type === 'promises';
+              return (
+                <Field
+                  key={f.key}
+                  label={f.label}
+                  htmlFor={`${proposal.id}-${f.key}`}
+                  required={f.required}
+                  className={wide ? 'sm:col-span-2' : undefined}
+                  error={isMissing ? 'Missing' : undefined}
+                  hint={
+                    <>
+                      {f.type === 'money' && typeof data[f.key] === 'number' ? <span className="num">{lac(data[f.key])}</span> : f.help}
+                      {edited.has(f.key) && <span className="ml-1 rounded bg-accent-soft px-1 text-[10px] text-accent">edited</span>}
+                    </>
+                  }
+                >
+                  <FieldInput id={`${proposal.id}-${f.key}`} def={f} value={data[f.key]} onChange={(v) => set(f.key, v)} invalid={isMissing} />
+                </Field>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        /* ─── read view: only what is filled in ─── */
+        <dl className="grid gap-x-6 gap-y-3.5 px-5 py-4 sm:grid-cols-2">
+          {shown.map((f) => {
+            const blank = isBlank(data[f.key]);
+            const wide = f.type === 'textarea' || f.type === 'promises';
+            return (
+              <div key={f.key} className={wide ? 'sm:col-span-2' : undefined}>
+                <dt className="text-xs text-muted">
+                  {f.label}
+                  {edited.has(f.key) && <span className="ml-1.5 rounded bg-accent-soft px-1 text-[10px] text-accent">edited</span>}
+                </dt>
+                <dd className={cx('mt-0.5 text-sm tabular-nums', blank ? 'font-medium text-warn' : 'text-ink')}>
+                  {blank ? 'Missing' : displayValue(f, data[f.key])}
+                </dd>
+              </div>
+            );
+          })}
+          {shown.length === 0 && <p className="text-sm text-muted">No details yet.</p>}
+        </dl>
+      )}
+
+      {/* database checks that passed, as plain notes */}
+      {notes.length > 0 && !editing && (
+        <ul className="space-y-1.5 border-t border-line px-5 py-3 text-[13px]" aria-label="Checked against records">
+          {notes.map((c, i) => (
+            <li key={i} className="flex items-start gap-2">
               <span className="mt-0.5 shrink-0">{CHECK_ICON[c.level as keyof typeof CHECK_ICON] ?? CHECK_ICON.info}</span>
-              <span className="min-w-0">
-                <span className={cx('font-medium', c.level === 'error' ? 'text-danger' : c.level === 'warn' ? 'text-warn' : 'text-ink')}>{c.label}</span>
+              <span className="min-w-0 text-ink-2">
+                {c.label}
                 {c.detail && <span className="block text-xs text-muted">{c.detail}</span>}
               </span>
             </li>
@@ -142,69 +257,36 @@ export function RecordCard({ proposal, recordTypes, onChanged }: { proposal: any
         </ul>
       )}
 
-      <div className="grid gap-3 px-4 py-4 sm:grid-cols-2">
-        {def.fields.map((f) => {
-          const isMissing = missing.includes(f.key) && (data[f.key] === undefined || data[f.key] === '' || data[f.key] === null);
-          const wide = f.type === 'textarea' || f.type === 'promises';
-          return (
-            <Field
-              key={f.key}
-              label={f.label}
-              htmlFor={`${proposal.id}-${f.key}`}
-              required={f.required}
-              className={wide ? 'sm:col-span-2' : undefined}
-              error={isMissing && !locked ? 'Missing — ask the sender or fill in' : undefined}
-              hint={
-                <>
-                  {f.type === 'money' && typeof data[f.key] === 'number' ? <span className="num">{lac(data[f.key])}</span> : f.help}
-                  {f.derived && <span className="ml-1 rounded bg-slate-100 px-1 text-[10px] text-muted">derived</span>}
-                  {edited.has(f.key) && <span className="ml-1 rounded bg-accent-soft px-1 text-[10px] text-accent">edited</span>}
-                </>
-              }
-            >
-              <FieldInput id={`${proposal.id}-${f.key}`} def={f} value={data[f.key]} onChange={(v) => set(f.key, v)} disabled={locked} invalid={isMissing && !locked} />
-            </Field>
-          );
-        })}
-      </div>
-
-      {(proposal.evidence?.length ?? 0) > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-line px-4 py-2.5">
-          <Quote className="size-3.5 text-muted" aria-label="Evidence from the message" />
-          {proposal.evidence.map((e: string, i: number) => (
-            <span key={i} className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-ink-2">“{e}”</span>
-          ))}
-        </div>
-      )}
-
       {errors.length > 0 && (
-        <div className="mx-4 mb-3 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger" role="alert">
+        <div className="mx-5 mb-3 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger" role="alert">
           <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
           <div>{errors.map((e) => <p key={e}>{e}</p>)}</div>
         </div>
       )}
 
+      {/* actions / outcome */}
       {proposal.status === 'approved' ? (
-        <div className="flex items-center gap-2 border-t border-line bg-ok-soft/60 px-4 py-2.5 text-sm text-ok">
-          <ShieldCheck className="size-4" aria-hidden /> Approved and saved to {DEPT_LABEL[proposal.department]} <span className="num text-xs text-ok/80">#{proposal.committedId?.slice(-8)}</span>
+        <div className="flex items-center gap-2 border-t border-line bg-ok-soft/60 px-5 py-3 text-sm text-ok">
+          <ShieldCheck className="size-4" aria-hidden /> Approved and saved to {DEPT_LABEL[proposal.department]}
         </div>
       ) : proposal.status === 'rejected' ? (
-        <div className="border-t border-line bg-slate-50 px-4 py-2.5 text-sm text-muted">Rejected — {proposal.rejectReason}</div>
+        <div className="border-t border-line bg-slate-50 px-5 py-3 text-sm text-muted">Rejected{proposal.rejectReason ? `: ${proposal.rejectReason}` : ''}</div>
       ) : proposal.status === 'superseded' ? (
-        <div className="border-t border-line bg-slate-50 px-4 py-2.5 text-xs text-muted">Superseded by a newer AI run</div>
-      ) : (
-        <div className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
-          <Select aria-label="Change department / record type" value={proposal.recordType} onChange={(e) => changeType(e.target.value)} disabled={!!busy} className="h-8 w-auto text-[13px]">
-            {Object.entries(recordTypes).map(([k, v]) => (
-              <option key={k} value={k}>{DEPT_LABEL[v.department]} · {v.label}</option>
-            ))}
-          </Select>
+        <div className="border-t border-line bg-slate-50 px-5 py-3 text-xs text-muted">Replaced by a newer AI run</div>
+      ) : editing ? (
+        <div className="flex flex-wrap items-center gap-2 border-t border-line px-5 py-3">
+          <Button size="sm" variant="ghost" onClick={cancelEdit} disabled={!!busy}>Cancel</Button>
           <div className="ml-auto flex gap-2">
-            <Button size="sm" variant="danger" icon={<Trash2 className="size-3.5" />} onClick={() => setRejectOpen(true)} disabled={!!busy}>Reject</Button>
-            {dirty && <Button size="sm" variant="outline" icon={<Save className="size-3.5" />} loading={busy === 'save'} onClick={save}>Save</Button>}
-            <Button size="sm" icon={<Check className="size-3.5" />} loading={busy === 'approve'} onClick={approve} disabled={!!busy && busy !== 'approve'}>
-              Approve & save
-            </Button>
+            <Button size="sm" variant="outline" icon={<Save className="size-3.5" />} loading={busy === 'save'} onClick={save} disabled={!dirty || (!!busy && busy !== 'save')}>Save</Button>
+            <Button size="sm" icon={<Check className="size-3.5" />} loading={busy === 'approve'} onClick={approve} disabled={!!busy && busy !== 'approve'}>Approve</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2 border-t border-line px-5 py-3">
+          <Button size="sm" variant="ghost" icon={<Pencil className="size-3.5" />} onClick={() => setEditing(true)} disabled={!!busy}>Edit</Button>
+          <div className="ml-auto flex gap-2">
+            <Button size="sm" variant="danger" onClick={() => setRejectOpen(true)} disabled={!!busy}>Reject</Button>
+            <Button size="sm" icon={<Check className="size-3.5" />} loading={busy === 'approve'} onClick={approve} disabled={!!busy && busy !== 'approve'}>Approve</Button>
           </div>
         </div>
       )}
