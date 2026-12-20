@@ -8,6 +8,7 @@ import { ChatService } from '../chat/chat.service';
 import { CommitService } from './commit.service';
 import { config } from '../config';
 import { normalizePhone } from '../common/normalize';
+import { availabilityText, type Availability } from '../common/replies';
 import { DEPARTMENTS, missingRequired, recordTypeDef, RECORD_TYPES } from '../domain/record-types';
 import type { SenderContext } from '../agent/prompt';
 
@@ -222,14 +223,19 @@ export class InboxService {
       });
 
       let status = post.drafts.length ? 'needs_review' : 'completed';
+      // plot availability found in the DB for an enquiry; never answered for a flagged message
+      const availability = post.injection.detected ? undefined : post.drafts.find((d) => d.availability)?.availability;
       if (post.followUp) {
         status = 'needs_info';
         const viaChat = !!msg.conversationId;
         await this.prisma.followUp.updateMany({ where: { inboxMessageId: id, status: 'open' }, data: { status: 'closed' } });
         await this.prisma.followUp.create({ data: { inboxMessageId: id, question: post.followUp.question, missingFields: json(post.followUp.missingFields), deliveredVia: viaChat ? 'chat' : 'dashboard' } });
-        if (viaChat) await this.chat.sendOutbound(msg.conversationId!, post.followUp.question, id);
+        if (viaChat) {
+          if (availability) await this.chat.sendOutbound(msg.conversationId!, availabilityText(availability, out.result.language !== 'english'), id, 'system');
+          await this.chat.sendOutbound(msg.conversationId!, post.followUp.question, id);
+        }
       } else if (msg.conversationId) {
-        await this.chat.sendOutbound(msg.conversationId, this.ackText(out.result.language, post.drafts.map((d) => d.department), out.result.noActionReason, post.injection.detected), id, 'system');
+        await this.chat.sendOutbound(msg.conversationId, this.ackText(out.result.language, post.drafts.map((d) => d.department), out.result.noActionReason, post.injection.detected, availability), id, 'system');
       }
 
       await this.prisma.inboxMessage.update({
@@ -255,9 +261,17 @@ export class InboxService {
     }
   }
 
-  ackText(language: string, departments: string[], noActionReason?: string, injection?: boolean) {
+  ackText(language: string, departments: string[], noActionReason?: string, injection?: boolean, availability?: Availability) {
     const urdu = language !== 'english';
-    const labels = [...new Set(departments)].map((k) => DEPARTMENTS.find((d) => d.key === k)?.label ?? k);
+    const label = (k: string) => DEPARTMENTS.find((d) => d.key === k)?.label ?? k;
+    const labels = [...new Set(departments)].map(label);
+    if (availability) {
+      // answer the enquiry from the DB; mention any other department the message also went to
+      const others = [...new Set(departments.filter((k) => k !== 'marketing'))].map(label);
+      const text = availabilityText(availability, urdu);
+      if (!others.length) return text;
+      return `${text} ${urdu ? `Aap ki doosri request ${others.join(' aur ')} ko bhej di gayi hai.` : `Your other request has been sent to ${others.join(' and ')}.`}`;
+    }
     if (!labels.length) {
       if (injection) return urdu ? 'Aap ka message mil gaya hai. Hamara staff is ko dekh lega.' : 'Your message has been received and will be reviewed by our staff.';
       return urdu ? 'Shukriya! Hum aap ki kya madad kar sakte hain? Plot number aur apni request likh dein.' : 'Thank you! How can we help? Please share your plot number and request.';

@@ -4,6 +4,7 @@ import { nameSimilarity } from '../common/fuzzy';
 import { detectInjection } from '../common/injection';
 import { findDayMonthDates, normalizeCnic, normalizeIsoDate, normalizePhone, normalizePlotId, parseAmountPKR, toLac } from '../common/normalize';
 import { COMPLAINT_CATEGORIES, DepartmentKey, isEmpty, missingRequired, recordTypeDef, RECORD_TYPES, RecordTypeKey } from '../domain/record-types';
+import type { Availability, PlotOption } from '../common/replies';
 import type { SubmitResult } from './schema';
 import type { SenderContext } from './prompt';
 
@@ -24,6 +25,8 @@ export interface Draft {
   checks: Check[];
   flags: string[];
   missingFields: string[];
+  /** Lead only: available plots matching the enquiry, used for the chat reply (not saved) */
+  availability?: Availability;
 }
 
 export interface PostResult {
@@ -468,17 +471,34 @@ export class PostprocessService {
       if (!dup.existingLeads?.length && !dup.existingPerson) d.checks.push({ level: 'ok', label: 'New contact — no duplicate lead', source: 'db' });
     }
     if (d.data.sizeMarla || d.data.blockPreference || d.data.budgetMax) {
-      const res: any = await this.tools.searchPlots({
-        block: d.data.blockPreference,
-        sizeMarla: d.data.sizeMarla,
-        status: 'available',
-        maxPrice: d.data.budgetMax ? Math.round(d.data.budgetMax * 1.05) : undefined,
-        limit: 5,
-      });
+      const maxPrice = d.data.budgetMax ? Math.round(d.data.budgetMax * 1.05) : undefined;
+      const res: any = await this.tools.searchPlots({ block: d.data.blockPreference, sizeMarla: d.data.sizeMarla, status: 'available', maxPrice, limit: 5 });
+      const pick = (plots: any[]): PlotOption[] => plots.map((p) => ({ plotId: p.plotId, sizeMarla: p.sizeMarla, listPrice: p.listPrice }));
+      const describe = (plots: PlotOption[]) => plots.map((p) => `${p.plotId} (${p.sizeMarla} marla, ${toLac(p.listPrice)})`).join(', ');
       if (res.plots.length) {
         d.data.suggestedPlots = res.plots.slice(0, 5).map((p: any) => p.plotId);
-        d.checks.push({ level: 'info', label: `${res.total} matching available plot${res.total === 1 ? '' : 's'}`, detail: res.plots.slice(0, 5).map((p: any) => `${p.plotId} (${p.sizeMarla} marla, ${toLac(p.listPrice)})`).join(', '), source: 'db' });
+        d.checks.push({ level: 'info', label: `${res.total} matching available plot${res.total === 1 ? '' : 's'}`, detail: describe(pick(res.plots.slice(0, 5))), source: 'db' });
       } else d.checks.push({ level: 'info', label: 'No available plots match the size/budget right now', source: 'db' });
+
+      // The reply to the sender uses the exact budget (staff suggestions above allow 5% over it)
+      const budget = d.data.budgetMax as number | undefined;
+      const exact: any = budget ? await this.tools.searchPlots({ block: d.data.blockPreference, sizeMarla: d.data.sizeMarla, status: 'available', maxPrice: budget, limit: 5 }) : res;
+      d.availability = { block: d.data.blockPreference, sizeMarla: d.data.sizeMarla, budgetMax: budget, total: exact.total, plots: pick(exact.plots.slice(0, 5)) };
+      if (!exact.total) {
+        // nearest options: same size and budget in any block, else the cheapest above the budget
+        if (d.data.blockPreference) {
+          const alt: any = await this.tools.searchPlots({ sizeMarla: d.data.sizeMarla, status: 'available', maxPrice: budget, limit: 4 });
+          if (alt.plots.length) d.availability.alternatives = { relaxed: 'block', plots: pick(alt.plots) };
+        }
+        if (!d.availability.alternatives && budget) {
+          const alt: any = await this.tools.searchPlots({ block: d.data.blockPreference, sizeMarla: d.data.sizeMarla, status: 'available', minPrice: budget + 1, limit: 25 });
+          const cheapest = [...alt.plots].sort((a, b) => a.listPrice - b.listPrice).slice(0, 4);
+          if (cheapest.length) d.availability.alternatives = { relaxed: 'budget', plots: pick(cheapest) };
+        }
+        if (d.availability.alternatives && !res.plots.length) {
+          d.checks.push({ level: 'info', label: d.availability.alternatives.relaxed === 'block' ? 'Nearest options in other blocks' : 'Nearest options above budget', detail: describe(d.availability.alternatives.plots), source: 'db' });
+        }
+      }
     }
     return this.finish(d);
   }

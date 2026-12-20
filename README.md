@@ -8,7 +8,7 @@ An AI inbox for a housing society. People send messages as text in English or Ro
 
 ## How it works
 
-A message arrives through the chatbox. The AI (Google Gemini) transcribes voice notes, reads the text in photos, and looks up plots, owners, dealers and payments. Code then checks the facts and works out the amounts and dates. If something important is missing, such as a phone number, the AI asks the sender in the chat instead of guessing.
+A message arrives through the chatbox. The AI (Google Gemini) transcribes voice notes, reads the text in photos, and looks up plots, owners, dealers and payments. Code then checks the facts and works out the amounts and dates. If something important is missing, such as a phone number, the AI asks the sender in the chat instead of guessing. When someone asks whether a plot is available, the reply lists the matching plots and prices straight from the database.
 
 The result appears in the staff dashboard as a draft for one of six departments: Sales, Finance, Recovery, Customer Service, Marketing, or Transfer & Possession. Staff can edit it, then approve or reject it. Only an approved draft is saved as a record, and every approval is logged.
 
