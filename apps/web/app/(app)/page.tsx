@@ -96,7 +96,8 @@ export default function InboxPage() {
           <div className="space-y-3 p-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-14" />)}</div>
         ) : !rows?.length ? (
           <EmptyState icon={<InboxIcon className="size-5" />} title="Nothing here">
-            Send a message from the chatbox (voice note, photo or text), or add a bank SMS / email from <Link className="text-primary underline" href="/intake">New intake</Link>.
+            Send a message from the chatbox (voice note, photo or text).
+            {/* , or add a bank SMS / email from <Link className="text-primary underline" href="/intake">New intake</Link>. */}
           </EmptyState>
         ) : (
           <ul className="divide-y divide-line">

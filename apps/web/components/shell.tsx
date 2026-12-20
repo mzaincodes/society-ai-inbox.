@@ -10,7 +10,7 @@ const NAV = [
   { href: '/', label: 'Inbox', icon: Inbox, exact: true },
   { href: '/records', label: 'Department records', icon: Database },
   { href: '/reference', label: 'Plots & people', icon: Building2 },
-  { href: '/intake', label: 'New intake', icon: PlusCircle },
+  // { href: '/intake', label: 'New intake', icon: PlusCircle },
   { href: '/eval', label: 'Accuracy', icon: Gauge },
   { href: '/mcp', label: 'Tools & MCP', icon: Plug },
 ];
